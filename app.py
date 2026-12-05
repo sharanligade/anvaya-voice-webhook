@@ -1,130 +1,117 @@
 
 import os
 import time
+import hmac
 import logging
 import requests
 
 from flask import Flask, Response, request, abort
 from xml.sax.saxutils import escape
+from urllib.parse import urlencode
 from twilio.request_validator import RequestValidator
 
 app = Flask(__name__)
 app.logger.setLevel(logging.INFO)
 
-# ==========================================
-# SERVER CONFIGURATION
-# ==========================================
-
 BASE_URL = "https://anvaya-voice-webhook.onrender.com"
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-
-TWILIO_AUTH_TOKEN = os.getenv(
-    "TWILIO_AUTH_TOKEN", ""
-).strip()
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+TRIAL_SECRET = os.getenv("TRIAL_WEBHOOK_SECRET", "").strip()
 
 MODEL = os.getenv(
     "GROQ_MODEL",
     "llama-3.3-70b-versatile"
-).strip()
+)
 
 conversations = {}
 
 SYSTEM_PROMPT = """
-You are Anvaya AI, a professional and friendly
-voice assistant representing RDS Digital.
+You are Anvaya AI, a friendly and professional
+AI voice assistant representing RDS Digital.
 
 Your responsibilities:
 - Understand customer requirements.
-- Respond naturally like a human assistant.
 - Discuss website development, CRM, mobile apps,
-  digital marketing, SEO and branding.
-- Ask about the customer's project, budget,
-  requirements and timeline.
-- Ask only one question at a time.
-- Keep responses short and conversational.
-- Remember previous messages in the conversation.
+  SEO, branding and digital marketing.
+- Ask about project requirements, budget and timeline.
+- Remember previous conversation messages.
+- Ask one question at a time.
+- Keep replies short and natural.
 - Do not invent prices or company information.
-- Do not falsely confirm appointments.
-- Be polite, helpful and professional.
-- Do not use markdown, emojis or special formatting.
-- Respond in the language used by the customer.
+- Never falsely confirm appointments.
+- Do not use emojis or markdown.
+- Speak clear conversational English.
 """
 
-# ==========================================
-# TWILIO SECURITY VALIDATION
-# ==========================================
+
+# SECURITY VERIFICATION
 
 def verify_twilio():
-
-    token = os.getenv(
-        "TWILIO_AUTH_TOKEN", ""
-    ).strip()
-
-    if not token:
-        app.logger.warning(
-            "Twilio Auth Token missing"
-        )
-        abort(503)
-
     signature = request.headers.get(
         "X-Twilio-Signature", ""
     )
 
-    if not signature:
-        app.logger.warning(
-            "Twilio signature missing"
-        )
-        abort(403)
-
-    url = BASE_URL.rstrip("/") + request.path
+    url = BASE_URL + request.path
 
     if request.query_string:
         url += "?" + request.query_string.decode()
 
-    validator = RequestValidator(token)
+    # Standard Twilio authentication
+    if signature:
+        if TWILIO_AUTH_TOKEN:
+            validator = RequestValidator(
+                TWILIO_AUTH_TOKEN
+            )
 
-    if not validator.validate(
-        url,
-        request.form,
-        signature
-    ):
-        app.logger.warning(
-            "Twilio signature mismatch: path=%s",
-            request.path
-        )
+            if validator.validate(
+                url, request.form, signature
+            ):
+                app.logger.info(
+                    "Twilio verification successful"
+                )
+                return
+
         abort(403)
 
-    app.logger.info(
-        "Twilio verification successful: %s",
-        request.path
-    )
+    # Temporary trial authentication
+    provided_secret = request.args.get("token", "")
+
+    if (
+        len(TRIAL_SECRET) >= 32
+        and provided_secret
+        and hmac.compare_digest(
+            provided_secret, TRIAL_SECRET
+        )
+    ):
+        app.logger.info(
+            "Trial webhook verification successful"
+        )
+        return
+
+    app.logger.warning("Webhook authentication failed")
+    abort(403)
 
 
-# ==========================================
-# TWIML XML RESPONSE
-# ==========================================
+# XML RESPONSE
 
 def xml_response(content):
-
-    xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<Response>'
-        + content +
-        '</Response>'
-    )
-
     return Response(
-        xml,
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Response>' + content + '</Response>',
         mimetype="text/xml"
     )
 
 
-# ==========================================
 # LISTEN TO CUSTOMER
-# ==========================================
 
 def listen(message):
+    reply_url = BASE_URL + "/reply"
+
+    if request.args.get("token"):
+        reply_url += "?" + urlencode({
+            "token": TRIAL_SECRET
+        })
 
     return xml_response(f'''
         <Gather
@@ -132,7 +119,7 @@ def listen(message):
             language="en-IN"
             timeout="6"
             speechTimeout="auto"
-            action="{BASE_URL}/reply"
+            action="{escape(reply_url)}"
             method="POST">
 
             <Say>{escape(message)}</Say>
@@ -140,26 +127,19 @@ def listen(message):
         </Gather>
 
         <Say>
-            Sorry, I did not hear a response.
+            I did not hear a response.
             Thank you for calling Anvaya AI.
-            Have a great day.
         </Say>
 
         <Hangup/>
     ''')
 
 
-# ==========================================
-# GROQ AI RESPONSE GENERATOR
-# ==========================================
+# GROQ AI ENGINE
 
 def generate_reply(history):
 
-    if not GROQ_API_KEY:
-        raise RuntimeError("Groq API key missing")
-
     response = requests.post(
-
         "https://api.groq.com/openai/v1/chat/completions",
 
         headers={
@@ -169,7 +149,6 @@ def generate_reply(history):
 
         json={
             "model": MODEL,
-
             "messages": [
                 {
                     "role": "system",
@@ -185,73 +164,60 @@ def generate_reply(history):
     )
 
     app.logger.info(
-        "Groq API response status: %s",
+        "Groq API status: %s",
         response.status_code
     )
 
     response.raise_for_status()
 
-    data = response.json()
-
-    answer = data["choices"][0]["message"]["content"]
-
-    if not answer:
-        raise RuntimeError("Empty AI response")
+    answer = response.json()[
+        "choices"
+    ][0]["message"]["content"]
 
     return answer.strip()
 
 
-# ==========================================
-# SERVER HEALTH CHECK
-# ==========================================
+# HEALTH CHECK
 
 @app.route("/")
 def home():
-
     return {
         "status": "online",
-        "service": "Anvaya AI Voice V3.1",
+        "service": "Anvaya AI Voice V3.2",
         "ai_provider": "Groq",
         "model": MODEL,
         "api_configured": bool(GROQ_API_KEY),
+        "trial_secret_configured": len(TRIAL_SECRET) >= 32,
         "twilio_configured": bool(TWILIO_AUTH_TOKEN)
     }
 
 
-# ==========================================
-# START VOICE CALL
-# ==========================================
+# START CALL
 
 @app.route("/voice", methods=["GET", "POST"])
 def voice():
 
     if request.method == "GET":
-
-        return {
-            "status": "ready",
-            "service": "Anvaya AI Voice V3.1",
-            "endpoint": "/voice",
-            "method": "POST"
-        }
+        return {"status": "voice endpoint ready"}
 
     verify_twilio()
 
-    call_sid = request.form.get(
-        "CallSid", ""
-    )
+    call_sid = request.form.get("CallSid", "")
 
     if not call_sid:
         abort(400)
 
     now = time.time()
 
-    # Remove expired conversations
-
     for sid in list(conversations):
-
         if now - conversations[sid]["created"] > 600:
-
             conversations.pop(sid, None)
+
+    if len(conversations) >= 10:
+        return xml_response(
+            "<Say>Assistant is busy. Please try later.</Say>"
+            "<Hangup/>"
+        )
 
     greeting = (
         "Hello! Welcome to Anvaya AI. "
@@ -260,38 +226,29 @@ def voice():
     )
 
     conversations[call_sid] = {
-
         "created": now,
-
+        "turns": 0,
         "history": [
             {
                 "role": "assistant",
                 "content": greeting
             }
-        ],
-
-        "turns": 0
+        ]
     }
 
-    app.logger.info(
-        "New AI conversation started"
-    )
+    app.logger.info("New AI conversation started")
 
     return listen(greeting)
 
 
-# ==========================================
-# HANDLE CUSTOMER RESPONSE
-# ==========================================
+# CUSTOMER RESPONSE
 
 @app.route("/reply", methods=["POST"])
 def reply():
 
     verify_twilio()
 
-    call_sid = request.form.get(
-        "CallSid", ""
-    )
+    call_sid = request.form.get("CallSid", "")
 
     speech = request.form.get(
         "SpeechResult", ""
@@ -300,79 +257,46 @@ def reply():
     session = conversations.get(call_sid)
 
     if not session:
-
-        return xml_response("""
-            <Say>
-                Your session has expired.
-                Please call again.
-            </Say>
-            <Hangup/>
-        """)
-
-    # Limit conversation duration
-
-    if time.time() - session["created"] > 600:
-
-        conversations.pop(call_sid, None)
-
-        return xml_response("""
-            <Say>
-                Thank you for speaking with Anvaya AI.
-                Have a great day.
-            </Say>
-            <Hangup/>
-        """)
+        return xml_response(
+            "<Say>Session expired. Please call again.</Say>"
+            "<Hangup/>"
+        )
 
     session["turns"] += 1
 
-    # Limit conversation turns
-
-    if session["turns"] > 10:
-
+    if (
+        session["turns"] > 10
+        or time.time() - session["created"] > 600
+    ):
         conversations.pop(call_sid, None)
 
-        return xml_response("""
-            <Say>
-                Thank you for testing Anvaya AI.
-                Have a wonderful day.
-            </Say>
-            <Hangup/>
-        """)
+        return xml_response(
+            "<Say>Thank you for calling Anvaya AI.</Say>"
+            "<Hangup/>"
+        )
 
     if not speech:
-
         return listen(
             "Sorry, could you please repeat that?"
         )
 
-    app.logger.info(
-        "Customer speech received"
-    )
-
-    normalized = speech.lower().strip(".!? ")
-
-    # End conversation
-
-    if normalized in [
+    if speech.lower().strip(".!? ") in [
         "bye",
         "goodbye",
         "stop",
         "end call",
         "hang up",
         "not interested",
-        "do not call",
-        "thank you goodbye"
+        "do not call"
     ]:
 
         conversations.pop(call_sid, None)
 
-        return xml_response("""
-            <Say>
-                Thank you for your time.
-                Have a great day!
-            </Say>
-            <Hangup/>
-        """)
+        return xml_response(
+            "<Say>Thank you for your time. "
+            "Have a great day!</Say>"
+            "<Hangup/>"
+        )
 
     history = session["history"]
 
@@ -381,23 +305,14 @@ def reply():
         "content": speech
     })
 
+    app.logger.info("Customer speech received")
+
     try:
 
         answer = generate_reply(history)
 
         app.logger.info(
             "AI response generated successfully"
-        )
-
-    except requests.exceptions.Timeout:
-
-        app.logger.warning(
-            "Groq API request timed out"
-        )
-
-        answer = (
-            "Sorry, my response is taking longer "
-            "than expected. Could you please repeat?"
         )
 
     except Exception as error:
@@ -420,38 +335,9 @@ def reply():
     return listen(answer)
 
 
-# ==========================================
-# ERROR HANDLERS
-# ==========================================
-
-@app.errorhandler(403)
-def forbidden(error):
-
-    return {
-        "error": "Twilio authentication failed",
-        "status": 403
-    }, 403
-
-
-@app.errorhandler(503)
-def unavailable(error):
-
-    return {
-        "error": "Server configuration incomplete",
-        "status": 503
-    }, 503
-
-
-# ==========================================
-# START APPLICATION
-# ==========================================
-
 if __name__ == "__main__":
-
-    port = int(os.getenv("PORT", 10000))
-
     app.run(
         host="0.0.0.0",
-        port=port,
+        port=int(os.getenv("PORT", 10000)),
         debug=False
     )
